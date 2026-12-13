@@ -4,7 +4,10 @@ name: Hub AI (background)
 # Public logs: counts and percentages only. HUB_URL / HUB_AI_KEY come only from repository secrets and are masked.
 on:
   schedule:
-    - cron: '17 */6 * * *'   # incremental: new photos/videos/songs/files every 6 h; while a backlog is left each run starts the next (chain)
+    - cron: '17 * * * *'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/hub-ai.yml']
   workflow_dispatch:
     inputs:
       jobs: { description: 'Jobs (comma list) or auto', default: 'auto' }
@@ -27,6 +30,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       go: ${{ steps.p.outputs.go }}
+      pending: ${{ steps.p.outputs.pending }}
       jobs: ${{ steps.p.outputs.jobs }}
       shards: ${{ steps.p.outputs.shards }}
       of: ${{ steps.p.outputs.of }}
@@ -42,7 +46,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsS --retry 3 -H "x-hub-ai-key: $HUB_AI_KEY" "$HUB_URL/bgai/gh/plan" -o plan.json 2>/dev/null || { echo "hub not reachable"; exit 1; }
+          curl -fsS --connect-timeout 10 --max-time 45 --retry 3 -H "x-hub-ai-key: $HUB_AI_KEY" "$HUB_URL/bgai/gh/plan" -o plan.json 2>/dev/null || { echo "hub not reachable"; exit 1; }
           python3 - <<'PY'
           import json, os
           p = json.load(open('plan.json')); i = lambda k, d: (os.environ.get('IN_' + k) or d)
@@ -60,6 +64,8 @@ jobs:
           for j in known: print('%-8s %5.1f%%  %d left' % (j['job'], j['pct'], j['left']))
           print('shards %d, minutes %d, go %s' % (shards, mins, go))
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              pending = sum(j['left'] for j in known if j['enabled'])
+              print('pending=' + str(pending), file=f)
               f.write('go=%s\njobs=%s\njobkey=%s\nshards=%s\nof=%d\nminutes=%d\n' % ('true' if go else 'false', ','.join(jobs), '-'.join(sorted(jobs)) or 'none', json.dumps(list(range(shards))), shards, mins))
           PY
           rm -f plan.json
@@ -118,15 +124,17 @@ jobs:
     steps:
       - shell: bash
         env:
+          START_PENDING: ${{ needs.plan.outputs.pending }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           h="${HUB_URL#*://}"; h="${h%%/*}"; [ -n "$h" ] && echo "::add-mask::$h" && echo "::add-mask::${h%%.*}"
-          curl -fsS --retry 3 -H "x-hub-ai-key: $HUB_AI_KEY" "$HUB_URL/bgai/gh/plan" -o plan.json 2>/dev/null || { echo "hub not reachable"; exit 0; }
+          curl -fsS --connect-timeout 10 --max-time 45 --retry 3 -H "x-hub-ai-key: $HUB_AI_KEY" "$HUB_URL/bgai/gh/plan" -o plan.json 2>/dev/null || { echo "hub not reachable"; exit 0; }
           next=$(python3 -c "
-          import json; p = json.load(open('plan.json'))
+          import json, os; p = json.load(open('plan.json'))
+          remaining = sum(j['left'] for j in p['jobs'] if j['enabled'])
           for j in p['jobs']: print('%-8s %5.1f%%  %d left' % (j['job'], j['pct'], j['left']), flush=True)
-          print('NEXT=' + ('yes' if p.get('go') and p.get('cfg', {}).get('chain', True) and p.get('minutesLeft', 0) > 20 and any(j['enabled'] and j['left'] > 0 for j in p['jobs']) else 'no'))" | tee /dev/stderr | sed -n 's/^NEXT=//p')
+          print('NEXT=' + ('yes' if p.get('go') and p.get('cfg', {}).get('chain', True) and p.get('minutesLeft', 0) > 20 and 0 < remaining < int(os.environ['START_PENDING']) else 'no'))" | tee /dev/stderr | sed -n 's/^NEXT=//p')
           rm -f plan.json
           echo "next run: $next"
           if [ "$next" = yes ]; then sleep 30; gh workflow run hub-ai.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"; fi
